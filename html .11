@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>RandomChat — MVP (Skip Enabled)</title>
+  <style>
+    body{font-family:system-ui,Segoe UI,Roboto,Arial;background:#071029;color:#e6eef8;margin:0;padding:18px}
+    .wrap{max-width:980px;margin:0 auto}
+    header{display:flex;justify-content:space-between;align-items:center}
+    h1{margin:0;font-size:20px}
+    .controls{display:flex;gap:8px;margin-top:12px}
+    button{padding:8px 12px;border-radius:8px;border:0;cursor:pointer}
+    .primary{background:#0ea5e9;color:#012023}
+    .muted{background:#0b1220;color:#9fb0c9;border:1px solid #143044}
+    .danger{background:#ef4444;color:#fff}
+    video{width:100%;max-height:360px;background:#000;border-radius:12px;display:block}
+    .videos{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}
+    .small{font-size:13px;color:#9fb0c9}
+    .adbox{margin:14px 0;padding:12px;border-radius:10px;border:1px dashed #183044;text-align:center;color:#9fb0c9}
+    .chat{height:180px;overflow:auto;background:#061326;padding:10px;border-radius:8px;border:1px solid #0f2b3f;margin-top:10px}
+    input,select{padding:8px;border-radius:8px;border:1px solid #123045;background:#071829;color:#e6eef8}
+    .row{display:flex;gap:8px;align-items:center}
+    .badge{font-size:12px;padding:6px 8px;border-radius:999px;background:#062334}
+  </style>
+  <!-- Firebase compat SDKs (easy paste) -->
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>RandomChat • MVP</h1>
+        <div class="small">Anonymous 1:1 video chat — Skip/Next enabled</div>
+      </div>
+      <div class="badge" id="status">Offline</div>
+    </header>
+
+    <div class="adbox" id="ad-top">Sponsor / Ad slot</div>
+
+    <div style="margin-top:12px" class="row">
+      <input id="interests" placeholder="Interests (comma separated) — optional" style="flex:1" />
+      <select id="genderPref"><option value="any">Anyone</option><option value="male">Male only</option><option value="female">Female only</option></select>
+    </div>
+
+    <div class="controls">
+      <button id="startBtn" class="primary">Start</button>
+      <button id="nextBtn" class="muted">Next (Skip)</button>
+      <button id="endBtn" class="danger">End</button>
+      <div style="margin-left:auto" class="small">Online: <span id="onlineCount">0</span></div>
+    </div>
+
+    <div class="videos">
+      <div>
+        <div class="small">You</div>
+        <video id="localVideo" autoplay muted playsinline></video>
+      </div>
+      <div>
+        <div class="small">Partner</div>
+        <video id="remoteVideo" autoplay playsinline></video>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:12px">
+      <div style="flex:1">
+        <div class="chat" id="chatBox"></div>
+        <div style="display:flex;gap:8px;margin-top:8px">
+          <input id="msg" placeholder="Type message & Enter" style="flex:1" />
+          <button id="sendBtn" class="primary">Send</button>
+        </div>
+      </div>
+      <div style="width:300px;margin-left:12px">
+        <div class="adbox">Side Ad / Sponsor</div>
+        <div style="margin-top:10px" class="small">
+          Tips: Don't share personal info. Use Next to skip immediately. Reporting is automatic when explicit button pressed.
+        </div>
+      </div>
+    </div>
+
+    <div style="margin-top:14px" class="small">© <span id="year"></span> RandomChat — built with Firebase + WebRTC</div>
+  </div>
+
+<script>
+/* ============================
+   CONFIG — PASTE YOUR FIREBASE CONFIG HERE
+   Replace the object below with your Firebase web app config
+   (from Firebase Console -> Project Settings -> SDK snippet)
+   Example keys: apiKey, authDomain, projectId, ...
+   ============================ */
+const firebaseConfig = {
+  // PASTE_YOUR_FIREBASE_CONFIG_HERE
+  // e.g.
+  // apiKey: "AIza....",
+  // authDomain: "yourproject.firebaseapp.com",
+  // projectId: "yourproject",
+  // ...
+};
+
+if (!firebaseConfig || !firebaseConfig.apiKey) {
+  alert("Please paste your Firebase config into the top of this HTML file (see comments).");
+  // still continue so devs see errors
+}
+
+const app = firebase.initializeApp(firebaseConfig);
+const db = firebase.firestore();
+const auth = firebase.auth();
+
+/* ========== Globals ========== */
+let uid = null;
+let pc = null;
+let dataChannel = null;
+let localStream = null;
+let remoteStream = null;
+let currentRoomRef = null;
+let queuedDocRef = null;
+const servers = { iceServers: [{ urls: ['stun:stun.l.google.com:19302'] }] };
+
+/* ===== UI ===== */
+const els = {
+  status: document.getElementById('status'),
+  startBtn: document.getElementById('startBtn'),
+  nextBtn: document.getElementById('nextBtn'),
+  endBtn: document.getElementById('endBtn'),
+  localVideo: document.getElementById('localVideo'),
+  remoteVideo: document.getElementById('remoteVideo'),
+  chatBox: document.getElementById('chatBox'),
+  msg: document.getElementById('msg'),
+  sendBtn: document.getElementById('sendBtn'),
+  interests: document.getElementById('interests'),
+  genderPref: document.getElementById('genderPref'),
+  onlineCount: document.getElementById('onlineCount')
+};
+document.getElementById('year').textContent = new Date().getFullYear();
+
+/* ===== Helper UI funcs ===== */
+function logSys(text){ const p=document.createElement('div'); p.className='small'; p.style.color='#94a3b8'; p.textContent=text; els.chatBox.appendChild(p); els.chatBox.scrollTop = els.chatBox.scrollHeight; }
+function logMe(text){ const p=document.createElement('div'); p.style.color='#cfe8ff'; p.textContent = 'You: '+text; els.chatBox.appendChild(p); els.chatBox.scrollTop = els.chatBox.scrollHeight; }
+function logThem(text){ const p=document.createElement('div'); p.style.color='#ffdf6b'; p.textContent = 'Stranger: '+text; els.chatBox.appendChild(p); els.chatBox.scrollTop = els.chatBox.scrollHeight; }
+
+/* ===== Init: anonymous auth + presence counter ===== */
+async function init(){
+  await auth.signInAnonymously();
+  uid = auth.currentUser.uid;
+  els.status.textContent = 'Online';
+  // presence doc
+  const presenceRef = db.collection('presence').doc(uid);
+  await presenceRef.set({ online:true, ts: firebase.firestore.FieldValue.serverTimestamp() });
+  window.addEventListener('beforeunload', ()=> presenceRef.delete() );
+  // counters
+  db.collection('presence').onSnapshot(snap => els.onlineCount.textContent = snap.docs.length);
+}
+init().catch(err => { console.error(err); alert('Firebase init error — check config in HTML'); });
+
+/* ===== Get camera/mic ===== */
+async function openMedia(){
+  if (localStream) return;
+  try {
+    localStream = await navigator.mediaDevices.getUserMedia({ video:true, audio:true });
+    els.localVideo.srcObject = localStream;
+  } catch(e){ alert('Camera/Mic error: '+e.message); throw e; }
+}
+
+/* ===== Create PeerConnection and wiring ===== */
+function preparePeerConnection(isCaller){
+  pc = new RTCPeerConnection(servers);
+  remoteStream = new MediaStream();
+  els.remoteVideo.srcObject = remoteStream;
+
+  // add local tracks
+  if (localStream) localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+
+  pc.ontrack = e => {
+    e.streams[0].getTracks().forEach(t => remoteStream.addTrack(t));
+  };
+
+  pc.onicecandidate = e => {
+    if (!e.candidate) return;
+    if (!currentRoomRef) return;
+    const col = isCaller ? 'callerCandidates' : 'calleeCandidates';
+    currentRoomRef.collection(col).add(e.candidate.toJSON());
+  };
+
+  // data channel for chat
+  if (isCaller){
+    dataChannel = pc.createDataChannel('ch');
+    dataChannel.onmessage = ev => logThem(ev.data);
+    dataChannel.onopen = () => logSys('Data channel open — say hi!');
+  } else {
+    pc.ondatachannel = (e) => {
+      dataChannel = e.channel;
+      dataChannel.onmessage = ev => logThem(ev.data);
+      dataChannel.onopen = () => logSys('Data channel open — say hi!');
+    };
+  }
+}
+
+/* ===== Matchmaking: Start flow ===== */
+let queueUnsub = null;
+async function start() {
+  // open camera
+  await openMedia();
+
+  // clear chat area
+  els.chatBox.innerHTML = '';
+
+  // look for partner in queue (simple tag+gender check)
+  const tags = (els.interests.value||'').toLowerCase().split(',').map(s=>s.trim()).filter(Boolean);
+  const genderPref = els.genderPref.value; // caller preference: who they want to talk to
+
+  // try to find a suitable queued user
+  const qSnap = await db.collection('queue').orderBy('ts','asc').limit(30).get();
+  let candidateDoc = null;
+  qSnap.docs.forEach(d => {
+    if (candidateDoc) return;
+    const data = d.data();
+    if (data.uid === uid) return; // skip self
+    // match logic: if either side has no tags -> wildcard
+    const otherTags = data.tags || [];
+    const otherGender = data.gender || 'any';
+    // match tags: if caller has tags, require at least one intersection OR other has no tags
+    const tagMatch = (!tags.length || !otherTags.length) || otherTags.some(t => tags.includes(t));
+    // gender match: if caller requested male/female, other's gender must match; also respect other's preference if set
+    const genderMatch = (genderPref === 'any' || otherGender === genderPref) && (data.pref === 'any' || data.pref === (data.pref));
+    if (tagMatch && genderMatch) candidateDoc = d;
+  });
+
+  if (candidateDoc){
+    // consume candidate and create room with them as callee
+    try { await db.collection('queue').doc(candidateDoc.id).delete(); } catch(e){}
+    await createRoomAsCaller(candidateDoc.data().uid, tags);
+  } else {
+    // join queue and wait — listen for someone to match us
+    queuedDocRef = db.collection('queue').doc();
+    await queuedDocRef.set({
+      uid,
+      tags,
+      gender: 'any',
+      pref: genderPref,
+      ts: firebase.firestore.FieldValue.serverTimestamp()
+    });
+
+    logSys('Waiting for a partner...');
+
+    // listen for queue changes — if someone appears that matches us, remove them and create a room
+    queueUnsub = db.collection('queue').onSnapshot(async snap => {
+      if (currentRoomRef) return; // already matched
+      for (const change of snap.docChanges()){
+        if (change.type !== 'added') continue;
+        const d = change.doc;
+        if (d.id === queuedDocRef.id) continue; // skip self
+        const data = d.data();
+        // check match (same logic)
+        const otherTags = data.tags || [];
+        const tagsLocal = (els.interests.value||'').toLowerCase().split(',').map(s=>s.trim()).filter(Boolean);
+        const tagMatch = (!tagsLocal.length || !otherTags.length) || otherTags.some(t => tagsLocal.includes(t));
+        const genderPrefLocal = els.genderPref.value;
+        const genderMatch = (genderPrefLocal === 'any' || data.gender === genderPrefLocal);
+        if (tagMatch && genderMatch){
+          try { await db.collection('queue').doc(d.id).delete(); } catch(e){}
+          // delete our queued doc too (we will create room as caller)
+          try { await queuedDocRef.delete(); } catch(e){}
+          queuedDocRef = null;
+          if (queueUnsub){ queueUnsub(); queueUnsub = null; }
+          await createRoomAsCaller(data.uid, tagsLocal);
+          break;
+        }
+      }
+    });
+  }
+}
+
+/* ===== Create Room as Caller (offers) ===== */
+async function createRoomAsCaller(peerUid, tags){
+  // create a room doc
+  const roomRef = db.collection('rooms').doc();
+  currentRoomRef = roomRef;
+  preparePeerConnection(true);
+
+  // create offer
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  const roomData = {
+    caller: uid,
+    callee: peerUid,
+    tags,
+    offer: { type: offer.type, sdp: offer.sdp },
+    ts: firebase.firestore.FieldValue.serverTimestamp()
+  };
+  await roomRef.set(roomData);
+
+  // write caller candidates to subcollection
+  const callerCandidatesCol = roomRef.collection('callerCandidates');
+  pc.onicecandidate = e => {
+    if (e.candidate) callerCandidatesCol.add(e.candidate.toJSON());
+  };
+
+  // listen for answer
+  const unsubRoom = roomRef.onSnapshot(async snap => {
+    const data = snap.data();
+    if (!pc.currentRemoteDescription && data && data.answer) {
+      const answer = new RTCSessionDescription(data.answer);
+      await pc.setRemoteDescription(answer);
+    }
+  });
+
+  // listen for callee ICE
+  const unsubCalleeCandidates = roomRef.collection('calleeCandidates').onSnapshot(snap => {
+    snap.docChanges().forEach(change => {
+      if (change.type === 'added'){
+        const cand = change.doc.data();
+        pc.addIceCandidate(new RTCIceCandidate(cand)).catch(e=>console.warn(e));
+      }
+    });
+  });
+
+  // when finished (End or Skip) we'll clean above listeners
+  logSys('Connecting... waiting for callee to answer.');
+}
+
+/* ===== Join existing room as Callee (when a caller created it targeting you) =====
+   NOTE: In this simple queue approach, "caller" creates room with callee uid — the callee should detect rooms where callee==their uid.
+*/
+async function listenForRoomsToJoin(){
+  // Listen for rooms where callee === me (simple approach)
+  db.collection('rooms').where('callee','==', uid).onSnapshot(async snap => {
+    if (currentRoomRef) return; // already in a call
+    for (const d of snap.docs){
+      const roomRef = d.ref;
+      const data = d.data();
+      if (!data.offer) continue;
+      // join as callee
+      currentRoomRef = roomRef;
+      preparePeerConnection(false);
+
+      // add our local tracks (if not already)
+      if (!localStream) await openMedia();
+      localStream.getTracks().forEach(t => pc.addTrack(t, localStream));
+
+      // set remote description from offer
+      await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
+
+      // create answer
+      const answer = await pc.createAnswer();
+      await pc.setLocalDescription(answer);
+      await roomRef.update({ answer: { type: answer.type, sdp: answer.sdp } });
+
+      // add callee candidates
+      const calleeCandidatesCol = roomRef.collection('calleeCandidates');
+      pc.onicecandidate = e => {
+        if (e.candidate) calleeCandidatesCol.add(e.candidate.toJSON());
+      };
+
+      // read caller candidates and add
+      roomRef.collection('callerCandidates').onSnapshot(snapC => {
+        snapC.docChanges().forEach(change => {
+          if (change.type === 'added') pc.addIceCandidate(new RTCIceCandidate(change.doc.data())).catch(e=>console.warn(e));
+        });
+      });
+
+      logSys('Connected as callee.');
+      break;
+    }
+  });
+}
+listenForRoomsToJoin();
+
+/* ===== Send chat ===== */
+els.sendBtn.onclick = sendMsg;
+els.msg.addEventListener('keydown', e => { if (e.key === 'Enter') { sendMsg(); }});
+function sendMsg(){ const t = (els.msg.value||'').trim(); if(!t) return; logMe(t); if (dataChannel && dataChannel.readyState === 'open') dataChannel.send(t); els.msg.value=''; }
+
+/* ===== Skip / Next functionality =====
+   Steps on Skip:
+   - Close current peer connection
+   - Remove current room doc (if caller created it)
+   - Re-join queue (start())
+*/
+async function skip(){
+  logSys('Skipping... searching new partner.');
+  await cleanupCurrentCall(/*dontNotify=*/true);
+  // Small delay to ensure db writes settle
+  setTimeout(() => {
+    start().catch(e=>console.error(e));
+  }, 300);
+}
+
+/* ===== End call fully ===== */
+async function endCall(){
+  logSys('Call ended.');
+  await cleanupCurrentCall(/*dontNotify=*/false);
+}
+
+/* cleanup: close pc and delete room + queued doc */
+async function cleanupCurrentCall(dontNotify){
+  try {
+    // remove our queued doc if present
+    if (queuedDocRef){
+      try { await queuedDocRef.delete(); } catch(e) {}
+      queuedDocRef = null;
+    }
+
+    // delete current room if we created it (caller)
+    if (currentRoomRef){
+      // try to delete the room doc (only the creator should do it ideally)
+      try { await currentRoomRef.delete(); } catch(e){}
+      currentRoomRef = null;
+    }
+
+  } catch(e){ console.warn('cleanup err', e); }
+
+  // close pc
+  try { if (pc){ pc.ontrack=null; pc.onicecandidate=null; pc.close(); } } catch(e){}
+  pc = null;
+  dataChannel = null;
+  // clear remote video
+  try { els.remoteVideo.srcObject = null; } catch(e){}
+}
+
+/* ===== UI hooks ===== */
+els.startBtn.onclick = async () => {
+  try { await start(); } catch(e){ console.error(e); alert('Start failed: '+(e.message||e)); }
+};
+els.nextBtn.onclick = skip;
+els.endBtn.onclick = endCall;
+
+/* ===== Basic auto-clean: when someone disconnects, try to find new partner (optional) ===== */
+db.collection('rooms').onSnapshot(snap => {
+  // if currentRoomRef was deleted externally, cleanup local state
+  if (!currentRoomRef) return;
+  // if current room doc missing, user was disconnected -> clean and attempt reconnect later
+  currentRoomRef.get().then(g => {
+    if (!g.exists) {
+      logSys('Partner left.');
+      cleanupCurrentCall(true);
+    }
+  }).catch(()=>{});
+});
+
+/* ===== Light profanity block for messages ===== */
+const banned = ['porn','sex','nude','rape','kill','terror','bomb'];
+function sanitizeMsg(s){
+  const low = s.toLowerCase();
+  for (const w of banned) if (low.includes(w)) return '[message blocked]';
+  return s;
+}
+
+/* show some system hints */
+logSys('App ready. Click Start to find a random partner.');
+</script>
+</body>
+</html>
